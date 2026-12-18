@@ -15,6 +15,12 @@ This is idempotent and self-healing: a missed cycle or a server restart just
 gets corrected on the next pass, because we mirror *state*, not events.
 
 Scope / safety rules baked in:
+  * NEW TRADES ONLY. The first cycle after the mirror is switched on takes a
+    *baseline* snapshot of whatever the source already holds. Those symbols are
+    ignored completely — not copied, not topped up, not trimmed, not closed —
+    until the source goes flat in them. Only positions opened *after* the
+    mirror was armed get mirrored, so pre-existing trades (and any later orders
+    that belong to them: scale-ins, partial exits, SL/TP changes) stay put.
   * LONG ONLY. Shorts in the source are ignored (fractional shorts aren't
     allowed at Alpaca anyway).
   * Fractional shares are kept as-is (e.g. 47 shares -> 0.47), which is why we
@@ -23,9 +29,10 @@ Scope / safety rules baked in:
     (tracked in mirror_state.json). Manual positions on the target are left
     untouched.
 
-Persistence (both git-ignored, live next to accounts.json):
-  * mirror.json        -> the user's settings (enabled, source, targets, divisor)
-  * mirror_state.json  -> which symbols/qty we've opened per target
+Persistence (all git-ignored, live next to accounts.json):
+  * mirror.json           -> the user's settings (enabled, source, targets, divisor)
+  * mirror_state.json     -> which symbols/qty we've opened per target
+  * mirror_baseline.json  -> the pre-existing source positions we're ignoring
 """
 from __future__ import annotations
 
@@ -38,6 +45,7 @@ from typing import Callable, List, Optional
 _ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = _ROOT / "mirror.json"
 STATE_PATH = _ROOT / "mirror_state.json"
+BASELINE_PATH = _ROOT / "mirror_baseline.json"
 
 # Alpaca rejects fractional/notional orders worth less than $1, and tiny qty
 # diffs are just noise — so we skip any adjustment below this dollar value.
@@ -54,6 +62,7 @@ _status: dict = {
     "last_error": None,
     "running": False,
     "mirrors": [],   # per-target snapshot built each cycle
+    "ignored": [],   # pre-existing source symbols we refuse to mirror
     "log": [],       # recent action strings (newest last, capped)
 }
 
@@ -100,6 +109,129 @@ def _load_state() -> dict:
 
 def _save_state(state: dict) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Baseline — the pre-existing source positions we deliberately ignore
+# ──────────────────────────────────────────────────────────────────────────
+# Shape: {"source": <account name>, "armed_at": <iso>, "symbols": {SYM: qty}}
+#
+# Armed on the first cycle after the mirror is enabled (or after the source
+# account is switched). A symbol goes on the ignore list if, at that moment,
+# the source has either an open position OR a live order in it — a resting
+# stop / take-profit / limit belongs to the old trade just as much as the
+# position does, so when it later moves, fills, or gets replaced we must stay
+# out of it.
+#
+# A symbol is released only once the source is *completely* done with it:
+# no position and no live order. After that a fresh entry counts as a
+# brand-new trade and is mirrored normally.
+
+
+def _load_baseline() -> dict:
+    try:
+        data = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("symbols"), dict):
+        return {}
+    return data
+
+
+def _save_baseline(baseline: dict) -> None:
+    BASELINE_PATH.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
+
+
+def _clear_baseline() -> None:
+    try:
+        BASELINE_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _managed_symbols(state: dict) -> set:
+    """Every symbol this engine already opened on some target."""
+    out: set = set()
+    for held in state.values():
+        if isinstance(held, dict):
+            out.update(str(sym).upper() for sym in held)
+    return out
+
+
+def _arm_baseline(source: str, positions, order_symbols: set) -> dict:
+    """Snapshot what the source is already busy with, so we never touch it.
+
+    Covers both open positions and symbols with a live order (a parked stop or
+    take-profit from an old trade counts — otherwise it would fill one day and
+    look like a brand-new entry to us).
+
+    Symbols we're *already* mirroring (they're in mirror_state.json from an
+    earlier run) are left off the list — dropping them would strand the copies
+    sitting on the live account, since the engine only closes what it tracks.
+    """
+    already_mirrored = _managed_symbols(_load_state())
+    symbols: dict[str, float] = {}
+    for p in positions:
+        sym = str(getattr(p, "symbol", "")).upper()
+        if not sym or sym in already_mirrored:
+            continue
+        symbols[sym] = _f(getattr(p, "qty", 0))
+    # Resting orders with no position yet (old entry/stop legs still working).
+    for sym in order_symbols:
+        if sym and sym not in already_mirrored:
+            symbols.setdefault(sym, 0.0)
+
+    baseline = {
+        "source": source,
+        "armed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "symbols": symbols,
+    }
+    _save_baseline(baseline)
+    if symbols:
+        _log(f"baseline armed — ignoring {len(symbols)} pre-existing symbol(s): "
+             + ", ".join(sorted(symbols)))
+    else:
+        _log("baseline armed — source is flat, mirroring everything from here")
+    return baseline
+
+
+def _apply_baseline(source: str, positions, order_symbols, desired: dict) -> tuple[dict, list]:
+    """Strip pre-existing trades out of `desired`; return (desired, ignored).
+
+    Also releases baselined symbols the source is completely finished with —
+    no position *and* no live order — so the next time that ticker is traded
+    it counts as a new trade.
+
+    `order_symbols` is None when the source's order list couldn't be read; in
+    that case nothing is released this cycle (staying out is the safe bet).
+    """
+    baseline = _load_baseline()
+    if not baseline or baseline.get("source") != source:
+        baseline = _arm_baseline(source, positions, order_symbols or set())
+
+    tracked = baseline.get("symbols", {})
+    # Any side counts as "still open" — a long→short flip must not release the
+    # symbol just because the long-only `desired` book no longer lists it.
+    busy = {str(getattr(p, "symbol", "")).upper() for p in positions}
+
+    if order_symbols is None:
+        released = []            # couldn't see the order book — release nothing
+    else:
+        busy |= set(order_symbols)
+        released = [sym for sym in tracked if sym not in busy]
+
+    if released:
+        for sym in released:
+            tracked.pop(sym, None)
+        _save_baseline(baseline)
+        _log("source finished with pre-existing " + ", ".join(sorted(released))
+             + " (no position, no open order) — new entries will be mirrored")
+
+    ignored = sorted(sym for sym in tracked if sym in desired)
+    for sym in tracked:
+        desired.pop(sym, None)
+    return desired, ignored
+
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -266,7 +398,11 @@ def reconcile(client_for: Callable, find_cfg: Callable) -> dict:
     if not cfg["enabled"] or not cfg["source"] or not cfg["targets"]:
         _status["running"] = False
         _status["mirrors"] = []
+        _status["ignored"] = []
         _status["last_error"] = None
+        # Forget the ignore list while we're off, so switching back on re-arms
+        # against whatever the source happens to be holding at that moment.
+        _clear_baseline()
         return status()
 
     _status["running"] = True
@@ -276,11 +412,28 @@ def reconcile(client_for: Callable, find_cfg: Callable) -> dict:
         return status()
 
     try:
-        desired = _desired_from_source(client_for(src_cfg).get_positions(), cfg["divisor"])
+        src_client = client_for(src_cfg)
+        src_positions = src_client.get_positions()
+        desired = _desired_from_source(src_positions, cfg["divisor"])
         _status["last_error"] = None
     except Exception as exc:
         _status["last_error"] = f"Source read failed: {exc}"
         return status()
+
+    # Live orders on the source keep their symbol on the ignore list — a stop
+    # being moved or a leg still working means that old trade isn't done yet.
+    # None = couldn't read them, which makes _apply_baseline release nothing.
+    try:
+        src_orders = _pending_symbols(src_client.get_open_orders())
+    except Exception:
+        src_orders = None
+
+    # Drop trades that were already live when the mirror was switched on.
+    # Under the same lock as the state file — arming reads mirror_state.json.
+    with _lock:
+        desired, _status["ignored"] = _apply_baseline(
+            cfg["source"], src_positions, src_orders, desired
+        )
 
     with _lock:
         state = _load_state()

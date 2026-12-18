@@ -4,6 +4,7 @@
 accounts.json
 mirror.json
 mirror_state.json
+mirror_baseline.json
 
 # Python
 __pycache__/
