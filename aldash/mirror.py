@@ -227,7 +227,10 @@ def _apply_baseline(source: str, positions, order_symbols, desired: dict) -> tup
         _log("source finished with pre-existing " + ", ".join(sorted(released))
              + " (no position, no open order) — new entries will be mirrored")
 
-    ignored = sorted(sym for sym in tracked if sym in desired)
+    # Report the whole ignore list, not just the symbols currently held — a
+    # baselined symbol sitting on nothing but a resting order still blocks a
+    # new trade in that ticker, so the dashboard must show it.
+    ignored = sorted(tracked)
     for sym in tracked:
         desired.pop(sym, None)
     return desired, ignored
