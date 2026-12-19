@@ -16,11 +16,13 @@ gets corrected on the next pass, because we mirror *state*, not events.
 
 Scope / safety rules baked in:
   * NEW TRADES ONLY. The first cycle after the mirror is switched on takes a
-    *baseline* snapshot of whatever the source already holds. Those symbols are
-    ignored completely — not copied, not topped up, not trimmed, not closed —
-    until the source goes flat in them. Only positions opened *after* the
-    mirror was armed get mirrored, so pre-existing trades (and any later orders
-    that belong to them: scale-ins, partial exits, SL/TP changes) stay put.
+    *baseline* snapshot of the positions the source already holds. Those
+    symbols are ignored completely — not copied, not topped up, not trimmed,
+    not closed — until the source goes flat in them, which also means every
+    order belonging to such a trade (scale-in, partial exit, SL/TP change) is
+    ignored for free. A resting order with no position behind it is NOT a
+    pre-existing trade: it is a pending new entry, and it mirrors normally the
+    moment it fills.
   * LONG ONLY. Shorts in the source are ignored (fractional shorts aren't
     allowed at Alpaca anyway).
   * Fractional shares are kept as-is (e.g. 47 shares -> 0.47), which is why we
@@ -117,15 +119,12 @@ def _save_state(state: dict) -> None:
 # Shape: {"source": <account name>, "armed_at": <iso>, "symbols": {SYM: qty}}
 #
 # Armed on the first cycle after the mirror is enabled (or after the source
-# account is switched). A symbol goes on the ignore list if, at that moment,
-# the source has either an open position OR a live order in it — a resting
-# stop / take-profit / limit belongs to the old trade just as much as the
-# position does, so when it later moves, fills, or gets replaced we must stay
-# out of it.
+# account is switched), from the source's OPEN POSITIONS only. A pending
+# limit/stop entry that hasn't filled is a new trade waiting to happen, not an
+# old one, so it is deliberately left off the list.
 #
-# A symbol is released only once the source is *completely* done with it:
-# no position and no live order. After that a fresh entry counts as a
-# brand-new trade and is mirrored normally.
+# A symbol is released as soon as the source no longer holds a position in it.
+# After that a fresh entry counts as a brand-new trade and is mirrored.
 
 
 def _load_baseline() -> dict:
@@ -158,12 +157,15 @@ def _managed_symbols(state: dict) -> set:
     return out
 
 
-def _arm_baseline(source: str, positions, order_symbols: set) -> dict:
-    """Snapshot what the source is already busy with, so we never touch it.
+def _arm_baseline(source: str, positions) -> dict:
+    """Snapshot the positions the source already holds, so we never touch them.
 
-    Covers both open positions and symbols with a live order (a parked stop or
-    take-profit from an old trade counts — otherwise it would fill one day and
-    look like a brand-new entry to us).
+    Only *open positions* count as pre-existing. A resting order with no
+    position behind it is a pending NEW entry that simply hasn't filled yet —
+    ignoring those would silently skip real trades. Orders that belong to an
+    ignored trade (a stop being moved, a partial exit, a scale-in) need no
+    special handling: their symbol is ignored for as long as the position
+    lives, so nothing they do reaches the live account.
 
     Symbols we're *already* mirroring (they're in mirror_state.json from an
     earlier run) are left off the list — dropping them would strand the copies
@@ -176,10 +178,6 @@ def _arm_baseline(source: str, positions, order_symbols: set) -> dict:
         if not sym or sym in already_mirrored:
             continue
         symbols[sym] = _f(getattr(p, "qty", 0))
-    # Resting orders with no position yet (old entry/stop legs still working).
-    for sym in order_symbols:
-        if sym and sym not in already_mirrored:
-            symbols.setdefault(sym, 0.0)
 
     baseline = {
         "source": source,
@@ -188,49 +186,39 @@ def _arm_baseline(source: str, positions, order_symbols: set) -> dict:
     }
     _save_baseline(baseline)
     if symbols:
-        _log(f"baseline armed — ignoring {len(symbols)} pre-existing symbol(s): "
+        _log(f"baseline armed — ignoring {len(symbols)} open position(s): "
              + ", ".join(sorted(symbols)))
     else:
         _log("baseline armed — source is flat, mirroring everything from here")
     return baseline
 
 
-def _apply_baseline(source: str, positions, order_symbols, desired: dict) -> tuple[dict, list]:
+def _apply_baseline(source: str, positions, desired: dict) -> tuple[dict, list]:
     """Strip pre-existing trades out of `desired`; return (desired, ignored).
 
-    Also releases baselined symbols the source is completely finished with —
-    no position *and* no live order — so the next time that ticker is traded
-    it counts as a new trade.
-
-    `order_symbols` is None when the source's order list couldn't be read; in
-    that case nothing is released this cycle (staying out is the safe bet).
+    Releases a baselined symbol as soon as the source no longer holds a
+    position in it — that old trade is over, so the next entry on that ticker
+    is a new trade and gets mirrored normally.
     """
     baseline = _load_baseline()
     if not baseline or baseline.get("source") != source:
-        baseline = _arm_baseline(source, positions, order_symbols or set())
+        baseline = _arm_baseline(source, positions)
 
     tracked = baseline.get("symbols", {})
     # Any side counts as "still open" — a long→short flip must not release the
     # symbol just because the long-only `desired` book no longer lists it.
-    busy = {str(getattr(p, "symbol", "")).upper() for p in positions}
+    held = {str(getattr(p, "symbol", "")).upper() for p in positions}
 
-    if order_symbols is None:
-        released = []            # couldn't see the order book — release nothing
-    else:
-        busy |= set(order_symbols)
-        released = [sym for sym in tracked if sym not in busy]
-
+    released = [sym for sym in tracked if sym not in held]
     if released:
         for sym in released:
             tracked.pop(sym, None)
         _save_baseline(baseline)
-        _log("source finished with pre-existing " + ", ".join(sorted(released))
-             + " (no position, no open order) — new entries will be mirrored")
+        _log("source closed pre-existing " + ", ".join(sorted(released))
+             + " — new entries on it will be mirrored")
 
-    # Report the whole ignore list, not just the symbols currently held — a
-    # baselined symbol sitting on nothing but a resting order still blocks a
-    # new trade in that ticker, so the dashboard must show it.
-    ignored = sorted(tracked)
+    ignored = [{"symbol": sym, "qty": round(_f(qty), 6)}
+               for sym, qty in sorted(tracked.items())]
     for sym in tracked:
         desired.pop(sym, None)
     return desired, ignored
@@ -258,9 +246,9 @@ def _log(msg: str) -> None:
 
 
 def status() -> dict:
-    """Snapshot of the engine for the dashboard (config merged in)."""
+    """Snapshot of the engine for the dashboard (config + baseline merged in)."""
     cfg = load_config()
-    return {**cfg, **_status}
+    return {**cfg, **_status, "armed_at": _load_baseline().get("armed_at")}
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -415,27 +403,18 @@ def reconcile(client_for: Callable, find_cfg: Callable) -> dict:
         return status()
 
     try:
-        src_client = client_for(src_cfg)
-        src_positions = src_client.get_positions()
+        src_positions = client_for(src_cfg).get_positions()
         desired = _desired_from_source(src_positions, cfg["divisor"])
         _status["last_error"] = None
     except Exception as exc:
         _status["last_error"] = f"Source read failed: {exc}"
         return status()
 
-    # Live orders on the source keep their symbol on the ignore list — a stop
-    # being moved or a leg still working means that old trade isn't done yet.
-    # None = couldn't read them, which makes _apply_baseline release nothing.
-    try:
-        src_orders = _pending_symbols(src_client.get_open_orders())
-    except Exception:
-        src_orders = None
-
-    # Drop trades that were already live when the mirror was switched on.
+    # Drop trades that were already open when the mirror was switched on.
     # Under the same lock as the state file — arming reads mirror_state.json.
     with _lock:
         desired, _status["ignored"] = _apply_baseline(
-            cfg["source"], src_positions, src_orders, desired
+            cfg["source"], src_positions, desired
         )
 
     with _lock:

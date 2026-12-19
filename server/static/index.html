@@ -753,7 +753,7 @@ async function renderMirror(){
     el("tabContent").innerHTML=`
       <div class="table-card" style="padding:22px">
         <div class="section-label" style="margin-bottom:6px">Copy paper trades to live — long only, qty ÷ divisor, no SL / TP</div>
-        <div class="faint" style="font-size:12.5px;margin-bottom:18px;line-height:1.5">When the source account opens a long, each target buys <b>shares ÷ divisor</b> as a market order. When the source closes (or trims) the position, the target follows. Runs automatically every few seconds while enabled.<br><b>New trades only:</b> whatever the source already has running when you switch this on — open positions <i>and</i> symbols with a live order — is ignored. Those tickers are left alone (no copy, no trim, no close) even if their stop moves or an old order fills; they're released once the source has no position and no open order in them.</div>
+        <div class="faint" style="font-size:12.5px;margin-bottom:18px;line-height:1.5">When the source account opens a long, each target buys <b>shares ÷ divisor</b> as a market order. When the source closes (or trims) the position, the target follows. Runs automatically every few seconds while enabled.<br><b>New trades only:</b> the positions the source already holds when you switch this on are ignored — left alone (no copy, no trim, no close) even if their stop moves, until the source closes them. A pending limit order that hasn't filled is <i>not</i> ignored: it's a new trade, and it mirrors the moment it fills.</div>
         <div class="grid-form">
           <div class="field"><label>Source (paper)</label><select id="mSrc">${srcOpts}</select></div>
           <div class="field"><label>Divisor</label><input type="number" id="mDiv" value="${c.divisor||100}" step="1" min="1"></div>
@@ -799,9 +799,15 @@ function renderMirrorStatus(c){
       <div class="table-wrap"><table class="ptable"><thead><tr><th class="l">Ticker</th><th>Target qty</th><th>Live qty</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
   });
   const log=(c.log||[]).slice(-12).reverse().map(l=>`<div class="mir-log-line">${l}</div>`).join("")||`<div class="faint">No activity yet.</div>`;
+  const ignRows=(c.ignored||[]).map(g=>{
+    const sym=(g&&g.symbol!==undefined)?g.symbol:g, q=(g&&g.qty!==undefined)?g.qty:null;
+    return `<tr><td class="td-l"><span class="ticker">${sym}</span></td><td class="num">${q===null?"":q}</td>
+      <td class="num faint">open before ${c.armed_at?String(c.armed_at).slice(11,16)+" UTC":"mirroring started"}</td></tr>`;
+  }).join("");
   const ign=(c.ignored||[]).length
-    ? `<div class="table-card" style="margin-top:14px;padding:14px 16px"><div class="section-label" style="margin-bottom:8px">Ignored — already running before mirroring started</div>
-        <div class="faint" style="font-size:12.5px;line-height:1.6">${(c.ignored||[]).map(sv=>`<span class="ticker">${sv}</span>`).join(" ")}<br>Not copied. Released automatically once the source has no position and no open order left in them.</div></div>`
+    ? `<div class="table-card" style="margin-top:14px"><div style="padding:12px 16px;border-bottom:1px solid var(--line);font-size:13px"><b>Ignored — open positions from before mirroring started</b></div>
+        <div class="table-wrap"><table class="ptable"><thead><tr><th class="l">Ticker</th><th>Source qty</th><th>Why</th></tr></thead><tbody>${ignRows}</tbody></table></div>
+        <div class="faint" style="padding:10px 16px;font-size:12px;line-height:1.5">Not copied, and their stops/exits are ignored too. Each one drops off this list as soon as the source closes it — a later re-entry mirrors normally. Pending limit orders are <b>not</b> listed here; they mirror when they fill.</div></div>`
     : "";
   box.innerHTML=`<div class="mir-statbar">Status: ${stateLbl}${c.last_run?` · last run ${String(c.last_run).slice(11,19)} UTC`:''}${c.last_error?` · <span class="loss">${c.last_error}</span>`:''}</div>
     ${mir}
